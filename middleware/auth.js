@@ -19,7 +19,12 @@ const auth = async (req, res, next) => {
 
         // 3. 驗證 token 是否由我們發放 (驗印章真偽)
         // 這裡的 secret 必須跟發放時用的一樣
-        const decoded = jwt.verify(token, process.env.JWT_SECRET || 'secret123');
+        const secret = process.env.JWT_SECRET;
+        if (typeof secret !== 'string' || secret.length < 32)
+            return res.status(503).json({message: '會員服務暫時無法使用'});
+        const decoded = jwt.verify(token, secret, {algorithms: ['HS256']});
+        if (!decoded || typeof decoded.id !== 'string' || !/^[0-9a-f]{24}$/i.test(decoded.id))
+            return res.status(401).json({message: '未授權：Token 無效'});
 
         // 4. 根據印章裡的身分證字號 (id)，去資料庫找這個人還在不在
         const currentUser = await User.findById(decoded.id);
@@ -34,7 +39,7 @@ const auth = async (req, res, next) => {
         next();
 
     } catch (error) {
-        console.error("JWT 驗證失敗:", error);
+        console.error("JWT 驗證失敗:", error.name);
         return res.status(401).json({ message: '未授權：Token 無效或過期' });
     }
 };
