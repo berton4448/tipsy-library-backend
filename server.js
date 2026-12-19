@@ -24,7 +24,39 @@ const User = require('./models/User');
 // 讓伺服器優先使用雲端環境指定的 PORT，如果沒有（本地端）才用 3000
 const port = process.env.PORT || 3000;
 
-app.use(cors());
+// Render terminates HTTPS at its reverse proxy. Trust only the directly connected proxy.
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+const publicSite = 'https://berton4448.github.io/--ZEN-bo-xum';
+const allowedOrigins = new Set([new URL(publicSite).origin, 'https://tipsy-server.onrender.com']);
+app.use(cors({
+    origin(origin, callback) { callback(null, !origin || allowedOrigins.has(origin)); },
+    methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization']
+}));
+app.use((req, res, next) => {
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('X-Frame-Options', 'DENY');
+    res.set('Referrer-Policy', 'no-referrer');
+    if (req.secure) res.set('Strict-Transport-Security', 'max-age=31536000');
+    res.set('Cache-Control', 'no-store');
+    next();
+});
+const validEmail = value => typeof value === 'string' && value.length <= 254 &&
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+const validPassword = value => typeof value === 'string' && value.length >= 8 &&
+    Buffer.byteLength(value, 'utf8') <= 72;
+const JWT_SECRET = process.env.JWT_SECRET;
+const signingReady = typeof JWT_SECRET === 'string' && JWT_SECRET.length >= 32;
+function requireSigning(req, res, next) {
+    if (!signingReady) return res.status(503).json({message: '會員服務暫時無法使用'});
+    next();
+}
+function publicUser(user) {
+    return { id: user._id, _id: user._id, username: user.username, email: user.email,
+        role: user.role, avatar: user.avatar, isSponsor: user.isSponsor,
+        favorites: user.favorites || [] };
+}
 
 // --- Stripe Webhook (必須放在 express.json 之前) ---
 app.post('/api/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
@@ -80,7 +112,7 @@ app.post('/api/webhook', express.raw({ type: 'application/json' }), async (req, 
     res.json({ received: true });
 });
 
-app.use(express.json());
+app.use(express.json({limit: '100kb'}));
 
 // --- 資安設定 ---
 /* app.use(mongoSanitize()); */
@@ -92,6 +124,10 @@ const limiter = rateLimit({
     message: '請求次數過多，請稍後再試'
 });
 app.use('/api', limiter);
+const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 15,
+    standardHeaders: 'draft-8', legacyHeaders: false,
+    message: {message: '請求次數過多，請稍後再試'} });
+app.use(['/api/register','/api/login','/api/google-login','/api/forgot-password','/api/reset-password'], authLimiter, requireSigning);
 
 
 // ==========================================
@@ -100,15 +136,14 @@ app.use('/api', limiter);
 
 // 1. [註冊 API] POST /api/register
 app.post('/api/register', async (req, res) => {
-    console.log("🔔 [註冊] 收到請求：", req.body);
 
     try {
-        const { username, email, password } = req.body;
-
-        // 檢查必填
-        if (!username || !email || !password) {
-            return res.status(400).json({ message: '請填寫所有欄位' });
+        const { username, email: rawEmail, password } = req.body || {};
+        if (typeof username !== 'string' || !username.trim() || username.length > 80 ||
+            !validEmail(rawEmail) || !validPassword(password)) {
+            return res.status(400).json({ message: '請填寫有效的名稱、Email 及至少 8 字元且不超過 72 位元組的密碼' });
         }
+        const email = rawEmail.trim().toLowerCase();
 
         // 檢查重複 Email
         const existingUser = await User.findOne({ email });
@@ -122,7 +157,7 @@ app.post('/api/register', async (req, res) => {
 
         // 建立使用者
         const newUser = await User.create({
-            username,
+            username: username.trim(),
             email,
             password: hashedPassword,
         });
@@ -130,8 +165,8 @@ app.post('/api/register', async (req, res) => {
         // 發放 Token
         const token = jwt.sign(
             { id: newUser._id },
-            process.env.JWT_SECRET || 'secret123',
-            { expiresIn: '1d' }
+            JWT_SECRET,
+            { expiresIn: '1d', algorithm: 'HS256' }
         );
 
         // 回傳成功
@@ -139,16 +174,11 @@ app.post('/api/register', async (req, res) => {
             success: true,
             message: '註冊成功！歡迎加入微醺圖書館',
             token,
-            user: {
-                id: newUser._id,
-                username: newUser.username,
-                email: newUser.email,
-                role: newUser.role
-            }
+            user: publicUser(newUser)
         });
 
     } catch (error) {
-        console.error("註冊錯誤:", error);
+        console.error("註冊錯誤:", error.name);
         res.status(500).json({ message: '伺服器錯誤' });
     }
 });
@@ -157,12 +187,12 @@ app.post('/api/register', async (req, res) => {
 // 2. [登入 API] POST /api/login
 app.post('/api/login', async (req, res) => {
     try {
-        const { email, password } = req.body;
-
-        // 檢查有無輸入
-        if (!email || !password) {
-            return res.status(400).json({ message: '請輸入 Email 和密碼' });
+        const { email: rawEmail, password } = req.body || {};
+        if (!validEmail(rawEmail) || typeof password !== 'string' || !password ||
+            Buffer.byteLength(password, 'utf8') > 72) {
+            return res.status(400).json({ message: '請輸入有效的 Email 和密碼' });
         }
+        const email = rawEmail.trim().toLowerCase();
 
         // 找使用者 (包含密碼欄位)
         const user = await User.findOne({ email }).select('+password');
@@ -179,7 +209,7 @@ app.post('/api/login', async (req, res) => {
         }
 
         // 比對密碼
-        const isMatch = await bcrypt.compare(password, user.password);
+        const isMatch = typeof user.password === 'string' && await bcrypt.compare(password, user.password);
 
         if (!isMatch) {
             // 密碼錯 -> 增加錯誤次數
@@ -204,25 +234,19 @@ app.post('/api/login', async (req, res) => {
         // 發放 Token
         const token = jwt.sign(
             { id: user._id },
-            process.env.JWT_SECRET || 'secret123',
-            { expiresIn: '1d' }
+            JWT_SECRET,
+            { expiresIn: '1d', algorithm: 'HS256' }
         );
 
         res.status(200).json({
             success: true,
             message: '登入成功！',
             token,
-            user: {
-                id: user._id,
-                username: user.username,
-                email: user.email,
-                role: user.role,
-                isSponsor: user.isSponsor
-            }
+            user: publicUser(user)
         });
 
     } catch (error) {
-        console.error("登入錯誤:", error);
+        console.error("登入錯誤:", error.name);
         res.status(500).json({ message: '伺服器錯誤' });
     }
 });
@@ -231,7 +255,9 @@ app.post('/api/login', async (req, res) => {
 // 2.5 [Google 登入 API] POST /api/google-login
 app.post('/api/google-login', async (req, res) => {
     try {
-        const { token } = req.body; // 接收前端傳來的 Google Token
+        const { token } = req.body || {};
+        if (!process.env.GOOGLE_CLIENT_ID || typeof token !== 'string' || token.length > 16384)
+            return res.status(400).json({message: 'Google 驗證失敗'});
 
         // 1. 向 Google 驗證這張 Token 是不是真的
         const ticket = await googleClient.verifyIdToken({
@@ -241,49 +267,45 @@ app.post('/api/google-login', async (req, res) => {
 
         // 2. 拿出使用者的 Google 資料
         const payload = ticket.getPayload();
-        const { sub: googleId, email, name, picture } = payload;
-
-        // 3. 去我們的資料庫找找看，這個 Email 或 Google ID 註冊過了嗎？
-        let user = await User.findOne({ email });
-
+        const { sub: googleId, email: rawEmail, name, picture, email_verified, hd } = payload || {};
+        if (typeof googleId !== 'string' || !validEmail(rawEmail) || email_verified !== true)
+            return res.status(401).json({message: 'Google 驗證失敗'});
+        const email = rawEmail.toLowerCase();
+        // Google sub 為固定身分；非 Gmail 或 Workspace 信箱不自動綁定既有帳號。
+        let user = await User.findOne({ googleId });
         if (!user) {
-            // 4. 如果是第一次來，自動幫他註冊一個新帳號！
-            user = await User.create({
-                username: name,
-                email: email,
-                googleId: googleId,
-                avatar: picture // 可以存 Google 的大頭貼
-                // 注意：因為是 Google 登入，所以我們不需要存密碼
-            });
-        } else if (!user.googleId) {
-            // 如果他以前是用帳號密碼註冊的，順便幫他綁定 Google ID
-            user.googleId = googleId;
-            await user.save();
+            const existing = await User.findOne({ email });
+            if (existing) {
+                if (existing.googleId || !(email.endsWith('@gmail.com') || (typeof hd === 'string' && hd === email.split('@')[1])))
+                    return res.status(401).json({message: '無法自動連結此帳號，請使用原本的登入方式'});
+                // Only bind if Google is authoritative for the email and no other sub is linked.
+                user = await User.findOneAndUpdate(
+                    {_id: existing._id, $or:[{googleId: {$exists:false}}, {googleId: null}, {googleId: ''}]},
+                    {$set: {googleId}}, {new: true}
+                );
+                if (!user) return res.status(401).json({message: '無法連結帳號'});
+            } else {
+                user = await User.create({ username: typeof name === 'string' ? name.slice(0,80) : 'Google 使用者',
+                    email, googleId, avatar: typeof picture === 'string' && picture.startsWith('https://') ? picture : undefined });
+            }
         }
 
         // 5. 發放我們自己的微醺 Token
         const jwtToken = jwt.sign(
             { id: user._id },
-            process.env.JWT_SECRET || 'secret123',
-            { expiresIn: '1d' }
+            JWT_SECRET,
+            { expiresIn: '1d', algorithm: 'HS256' }
         );
 
         res.status(200).json({
             success: true,
             message: 'Google 登入成功！',
             token: jwtToken,
-            user: {
-                id: user._id,
-                username: user.username,
-                email: user.email,
-                role: user.role,
-                avatar: user.avatar,
-                isSponsor: user.isSponsor
-            }
+            user: publicUser(user)
         });
 
     } catch (error) {
-        console.error("Google 登入錯誤:", error);
+        console.error("Google 登入錯誤:", error.name);
         res.status(401).json({ message: 'Google 驗證失敗' });
     }
 });
@@ -292,15 +314,13 @@ app.post('/api/google-login', async (req, res) => {
 // 2.6 [忘記密碼 API] POST /api/forgot-password
 app.post('/api/forgot-password', async (req, res) => {
     try {
-        const { email } = req.body;
-        if (!email) {
-            return res.status(400).json({ message: '請輸入 Email' });
-        }
-
+        const { email: rawEmail } = req.body || {};
+        if (!validEmail(rawEmail)) return res.status(400).json({message: '請輸入有效 Email'});
+        if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS)
+            return res.status(503).json({message: '密碼重設信件服務暫時無法使用'});
+        const email = rawEmail.trim().toLowerCase();
         const user = await User.findOne({ email });
-        if (!user) {
-            return res.status(404).json({ message: '找不到此 Email 的使用者' });
-        }
+        if (!user) return res.json({success: true, message: '若信箱存在且可重設密碼，將寄送重設信件。'});
 
         // 產生隨機 Token
         const resetToken = crypto.randomBytes(20).toString('hex');
@@ -323,7 +343,7 @@ app.post('/api/forgot-password', async (req, res) => {
 
         // 寄送 Email (包含指向重設密碼頁面的連結)
         // 使用 127.0.0.1:5500 作為前端網址以供 Live Server 測試
-        const clientUrl = process.env.CLIENT_URL || 'http://127.0.0.1:5500';
+        const clientUrl = publicSite;
         const resetUrl = `${clientUrl}/reset-password.html?token=${resetToken}`;
 
         const message = `
@@ -355,19 +375,10 @@ app.post('/api/forgot-password', async (req, res) => {
             html: message
         });
 
-        res.status(200).json({ success: true, message: '重設信件已寄出，請至信箱檢查' });
+        res.status(200).json({ success: true, message: '若信箱存在且可重設密碼，將寄送重設信件。' });
     } catch (error) {
-        console.error("忘記密碼錯誤:", error);
+        console.error("忘記密碼錯誤:", error.name);
 
-        // 如果錯誤發生，把剛才設定的 token 清掉
-        if (req.body.email) {
-            const user = await User.findOne({ email: req.body.email });
-            if (user) {
-                user.resetPasswordToken = undefined;
-                user.resetPasswordExpire = undefined;
-                await user.save({ validateBeforeSave: false });
-            }
-        }
         res.status(500).json({ message: 'Email 寄送失敗，系統錯誤' });
     }
 });
@@ -389,8 +400,8 @@ app.patch('/api/reset-password/:token', async (req, res) => {
         }
 
         const { password } = req.body;
-        if (!password) {
-            return res.status(400).json({ message: '請輸入新密碼' });
+        if (!validPassword(password)) {
+            return res.status(400).json({ message: '新密碼須至少 8 字元，且不超過 72 位元組' });
         }
 
         // 加密新密碼
@@ -404,7 +415,7 @@ app.patch('/api/reset-password/:token', async (req, res) => {
 
         res.status(200).json({ success: true, message: '密碼重設成功，請重新登入' });
     } catch (error) {
-        console.error("重設密碼錯誤:", error);
+        console.error("重設密碼錯誤:", error.name);
         res.status(500).json({ message: '系統錯誤' });
     }
 });
@@ -418,7 +429,7 @@ app.get('/api/me', auth, async (req, res) => {
     res.status(200).json({
         success: true,
         message: '歡迎進入 VIP 區域！',
-        user: req.user // 把使用者的詳細資料回傳給他看
+        user: publicUser(req.user)
     });
 });
 
@@ -431,7 +442,7 @@ const MONGODB_URI = process.env.MONGODB_URI;
 
 mongoose.connect(MONGODB_URI)
     .then(() => console.log("☁️  恭喜！成功連線到 MongoDB 雲端資料庫！"))
-    .catch(err => console.error("❌ 連線失敗，請檢查網址或密碼：", err));
+    .catch(err => console.error("❌ 資料庫連線失敗：", err.name));
 
 const cocktailSchema = new mongoose.Schema({
     id: Number,
@@ -467,7 +478,8 @@ app.get('/', (req, res) => {
 
 app.get('/api/cocktails', async (req, res) => {
     try {
-        const cocktails = await Cocktail.find();
+        const cocktails = await Cocktail.find().select('_id id name base abvDisplay abvLevel taste ingredients story method glass steps img available_stores material_refs avgRating ratingCount').lean();
+        res.set('Cache-Control', 'public, max-age=300, stale-while-revalidate=3600');
         res.json(cocktails);
     } catch (error) {
         res.status(500).json({ message: "伺服器錯誤" });
@@ -477,8 +489,10 @@ app.get('/api/cocktails', async (req, res) => {
 app.get('/api/materials/:name', async (req, res) => {
     try {
         const materialName = req.params.name;
-        // 使用正則表達式進行模糊比對
-        const material = await Material.findOne({ name: { $regex: materialName, $options: 'i' } });
+        if (typeof materialName !== 'string' || materialName.length > 100)
+            return res.status(400).json({message: '材料名稱格式錯誤'});
+        const literal = materialName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const material = await Material.findOne({ name: { $regex: literal, $options: 'i' } });
 
         if (!material) {
             return res.status(404).json({ success: false, message: '此材料正在館藏編入中...' });
@@ -496,6 +510,7 @@ app.get('/api/materials/:name', async (req, res) => {
 app.post('/api/cocktails/:id/collect', auth, async (req, res) => {
     try {
         const cocktailId = req.params.id;
+        if (!mongoose.isValidObjectId(cocktailId)) return res.status(400).json({message: '酒譜 ID 格式無效'});
 
         // 修正這裡：同時支援 req.user._id 或 req.user.id，避免 undefined
         const userId = req.user._id || req.user.id;
