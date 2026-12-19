@@ -384,34 +384,28 @@ app.post('/api/forgot-password', async (req, res) => {
 });
 
 // 2.7 [重設密碼 API] PATCH /api/reset-password/:token
-app.patch('/api/reset-password/:token', async (req, res) => {
+app.patch('/api/reset-password', async (req, res) => {
     try {
         // 將 URL 取得的 token 加密回原本存入資料庫的樣子，來找人
-        const resetPasswordToken = crypto.createHash('sha256').update(req.params.token).digest('hex');
+        const { token } = req.body || {};
+        if (typeof token !== 'string' || !/^[0-9a-f]{40}$/i.test(token))
+            return res.status(400).json({message: 'Token 無效或已過期'});
+        const resetPasswordToken = crypto.createHash('sha256').update(token).digest('hex');
 
-        // 找尋 Token 相符且尚未過期的使用者
-        const user = await User.findOne({
-            resetPasswordToken,
-            resetPasswordExpire: { $gt: Date.now() }
-        });
-
-        if (!user) {
-            return res.status(400).json({ message: 'Token 無效或已過期' });
-        }
-
-        const { password } = req.body;
+        const { password } = req.body || {};
         if (!validPassword(password)) {
             return res.status(400).json({ message: '新密碼須至少 8 字元，且不超過 72 位元組' });
         }
-
-        // 加密新密碼
-        const salt = await bcrypt.genSalt(10);
-        user.password = await bcrypt.hash(password, salt);
-
-        // 清除 Token
-        user.resetPasswordToken = undefined;
-        user.resetPasswordExpire = undefined;
-        await user.save();
+        // 原子性地使用一次性 token，避免並發請求重複重設。
+        const query = { resetPasswordToken, resetPasswordExpire: { $gt: Date.now() } };
+        if (!await User.exists(query)) return res.status(400).json({message: 'Token 無效或已過期'});
+        const hash = await bcrypt.hash(password, 10);
+        const user = await User.findOneAndUpdate(
+            { resetPasswordToken, resetPasswordExpire: { $gt: Date.now() } },
+            { $set: { password: hash, loginAttempts: 0 }, $unset: { resetPasswordToken: '', resetPasswordExpire: '', lockUntil: '' } },
+            { new: true }
+        );
+        if (!user) return res.status(400).json({message: 'Token 無效或已過期'});
 
         res.status(200).json({ success: true, message: '密碼重設成功，請重新登入' });
     } catch (error) {
